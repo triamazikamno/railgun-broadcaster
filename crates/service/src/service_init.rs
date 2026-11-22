@@ -26,6 +26,7 @@ use sync_service::{
     ChainConfig, ChainKey, ChainService, DEFAULT_INDEXED_WALLET_BLOCK_RANGE,
     IndexedArtifactSourceConfig, RailgunSyncOptions, SyncManager, WalletConfig, WalletHandle,
 };
+use tokio::sync::Semaphore;
 use tracing::{Instrument, info, info_span, warn};
 use tx_submit::TxBroadcaster;
 use waku_relay::client::Client;
@@ -34,7 +35,10 @@ use crate::auto_refill::{AutoRefillConfig, AutoRefillService};
 use crate::fee_note_assurance::FeeNoteAssuranceSubmissionTracker;
 use crate::fee_note_worker::FeeNoteAssuranceFallback;
 use crate::utxo_consolidation::{UtxoConsolidationConfig, UtxoConsolidationService};
-use crate::{BroadcasterPoiValidator, BroadcasterService, BroadcasterServiceError, WAD};
+use crate::{
+    BroadcasterPoiValidator, BroadcasterService, BroadcasterServiceError,
+    MAX_PENDING_REJECTION_REPLIES, WAD,
+};
 
 const FEE_BONUS_BPS_DENOMINATOR: U256 = uint!(10_000_U256);
 
@@ -146,6 +150,7 @@ impl BroadcasterService {
             count_transact_requests: Arc::new(AtomicU32::new(0)),
             count_txs_landed: Arc::new(AtomicU32::new(0)),
             client: deps.client.clone(),
+            rejection_reply_permits: Arc::new(Semaphore::new(MAX_PENDING_REJECTION_REPLIES)),
             poi,
             required_poi_list: deps.required_poi_list.clone(),
             query_rpc_pool,

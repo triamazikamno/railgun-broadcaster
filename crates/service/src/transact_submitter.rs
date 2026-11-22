@@ -16,6 +16,7 @@ use broadcaster_core::transact::{
 use broadcaster_core::transact_response::DecryptedTransactResponse;
 use fees::Manager as FeesManager;
 use local_db::DbStore;
+use poi::error::PoiError;
 use rand::seq::IndexedRandom;
 use tracing::{Instrument, error, info, info_span, warn};
 use tx_submit::{Queue, TxBroadcaster};
@@ -29,10 +30,14 @@ use crate::evm_tx::{
 };
 use crate::fee_note_store::{FeeNoteAssuranceDbExt, PendingFeeNoteAssuranceRecord};
 use crate::fee_note_worker::FeeNoteAssuranceFallback;
-use crate::{BroadcasterService, ResponseReceiver, pretty_number};
+use crate::{BroadcasterService, HandleTransactError, ResponseReceiver, pretty_number};
 
 const ESTIMATE_GAS_FAILED_RESPONSE_MESSAGE: &str =
     "Estimate gas failed, please refresh and try again";
+const INVALID_POI_PROOF_RESPONSE_MESSAGE: &str =
+    "Invalid Private POI proof, please update your wallet and try again";
+const POI_UNAVAILABLE_RESPONSE_MESSAGE: &str =
+    "Broadcaster could not validate Private POI, please try again later";
 
 impl BroadcasterService {
     pub fn spawn_tx_submitter(&self) {
@@ -372,7 +377,33 @@ fn transact_estimate_gas_error_message(
     }
 }
 
-async fn publish_transact_error_response(
+/// The error text for a decrypted request the service rejects before queueing.
+pub(crate) fn transact_rejection_message(error: &HandleTransactError) -> &'static str {
+    match error {
+        HandleTransactError::Poi(error) => poi_rejection_message(error),
+        HandleTransactError::Enqueue(_) => "Broadcaster is shutting down",
+        HandleTransactError::Decrypt(_)
+        | HandleTransactError::NotForUs
+        | HandleTransactError::Parse(_) => "Invalid transact request, please refresh and try again",
+    }
+}
+
+fn poi_rejection_message(error: &PoiError) -> &'static str {
+    match error {
+        PoiError::ValidateList { source, .. } => poi_rejection_message(source),
+        PoiError::MissingListKey
+        | PoiError::MissingProof { .. }
+        | PoiError::TxidMerklerootMismatch { .. }
+        | PoiError::InvalidSnarkProof
+        | PoiError::SnarkVerify { .. } => INVALID_POI_PROOF_RESPONSE_MESSAGE,
+        PoiError::MerkleRootsRejected => {
+            "Private POI merkleroots were rejected, please refresh and try again"
+        }
+        PoiError::RpcRequest { .. } => POI_UNAVAILABLE_RESPONSE_MESSAGE,
+    }
+}
+
+pub(crate) async fn publish_transact_error_response(
     client: &Client,
     transact_response_topic: &str,
     shared_key: &[u8; 32],

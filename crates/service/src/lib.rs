@@ -11,6 +11,8 @@ mod poi_validation;
 mod service_init;
 #[cfg(test)]
 mod shutdown_tests;
+#[cfg(test)]
+mod test_support;
 mod transact_submitter;
 mod utxo_consolidation;
 
@@ -33,9 +35,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 use thiserror::Error;
-use tracing::{info, warn};
+use tokio::sync::Semaphore;
+use tracing::{Instrument, debug, info, warn};
 use tx_submit::TxBroadcaster;
 use waku_relay::client::Client;
+use waku_relay::msg::ContentTopic;
 
 pub use crate::evm_tx::SubmitTxError;
 use crate::fee_note_assurance::FeeNoteAssuranceSubmissionTracker;
@@ -43,6 +47,7 @@ use crate::fee_note_worker::FeeNoteAssuranceFallback;
 pub use crate::manager::BroadcasterManager;
 pub use crate::poi_validation::BroadcasterPoiValidator;
 pub use crate::service_init::BroadcasterServiceDeps;
+use crate::transact_submitter::{publish_transact_error_response, transact_rejection_message};
 use poi::error::PoiError;
 use railgun_wallet::Utxo;
 use sync_service::SyncManagerError;
@@ -85,6 +90,10 @@ sol! {
 pub const API_VERSION: &str = "8.3.0";
 
 const WAD: U256 = uint!(1_000_000_000_000_000_000_U256);
+
+/// How many rejection replies one service may be publishing at once.
+/// Rejections past this get no reply.
+const MAX_PENDING_REJECTION_REPLIES: usize = 20;
 
 #[derive(Debug, Error)]
 pub enum HandleTransactError {
@@ -170,6 +179,7 @@ pub struct BroadcasterService {
     count_transact_requests: Arc<AtomicU32>,
     count_txs_landed: Arc<AtomicU32>,
     client: Arc<Client>,
+    rejection_reply_permits: Arc<Semaphore>,
     poi: Option<Arc<BroadcasterPoiValidator>>,
     required_poi_list: Vec<FixedBytes<32>>,
     query_rpc_pool: Arc<QueryRpcPool>,
@@ -210,7 +220,48 @@ impl BroadcasterService {
     ) -> Result<(), HandleTransactError> {
         let req = try_decrypt_transact_request(&self.key, pubkey, encrypted_data)?
             .ok_or(HandleTransactError::NotForUs)?;
+        let shared_key = req.shared_key;
 
+        let result = match self.admit_transact_request(&req).await {
+            Ok(parsed_transact) => self
+                .tx
+                .send((req, parsed_transact))
+                .await
+                .map_err(HandleTransactError::from),
+            Err(error) => Err(error),
+        };
+        // The requester waits for an answer, but publishing can take seconds and
+        // this runs in the receive loop that serves every chain. Reply from a
+        // capped number of tasks so a burst of rejections cannot stall that loop.
+        if let Err(error) = &result {
+            self.spawn_rejection_reply(shared_key, transact_rejection_message(error));
+        }
+        result
+    }
+
+    /// Publishes a rejection reply from a task, or skips it when
+    /// `MAX_PENDING_REJECTION_REPLIES` replies are already being published.
+    fn spawn_rejection_reply(&self, shared_key: [u8; 32], message: &'static str) {
+        let Ok(permit) = Arc::clone(&self.rejection_reply_permits).try_acquire_owned() else {
+            debug!("too many transact rejection replies in flight, skipping this one");
+            return;
+        };
+        let client = Arc::clone(&self.client);
+        let topic = ContentTopic::transact_response_topic(self.chain_id);
+        tokio::spawn(
+            async move {
+                publish_transact_error_response(&client, &topic, &shared_key, message).await;
+                drop(permit);
+            }
+            .in_current_span(),
+        );
+    }
+
+    /// Parses a decrypted request and validates its POI before it is queued.
+    async fn admit_transact_request(
+        &self,
+        req: &DecryptedTransact,
+    ) -> Result<ParsedTransactCalldata, HandleTransactError> {
         let mut parsed_transact = parse_transact_calldata(
             req.params.data.as_ref(),
             &self.key,
@@ -237,8 +288,7 @@ impl BroadcasterService {
                 .map_err(HandleTransactError::Parse)?;
         }
 
-        self.tx.send((req, parsed_transact)).await?;
-        Ok(())
+        Ok(parsed_transact)
     }
 
     pub async fn handle_trusted_signer_fees(
