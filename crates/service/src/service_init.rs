@@ -122,7 +122,6 @@ impl BroadcasterService {
                     WalletRegistration {
                         advertised_address_scope,
                         quick_sync_endpoint,
-                        relay_adapt_contract: settings.relay_adapt_contract,
                     },
                     deps,
                     &maintenance,
@@ -183,8 +182,9 @@ impl ResolvedChainSettings {
     fn resolve(chain_cfg: &Chain) -> Result<Self, BroadcasterServiceError> {
         let deployment_defaults = RailgunDeployment::for_chain(chain_cfg.chain_id);
         let timing_defaults = chain_timing_defaults(chain_cfg.chain_id);
-        let relay_adapt_contract =
-            resolve_relay_adapt_contract(chain_cfg, deployment_defaults.as_ref())?;
+        let relay_adapt_contract = chain_cfg
+            .relay_adapt_contract
+            .or_else(|| deployment_defaults.and_then(|config| config.relay_adapt_contract));
         let relay_adapt_7702_contract = chain_cfg
             .relay_adapt_7702_contract
             .or_else(|| deployment_defaults.map(|config| config.relay_adapt_7702_contract));
@@ -424,7 +424,6 @@ impl ServiceIdentity {
 struct WalletRegistration {
     advertised_address_scope: Option<(u8, ChainId)>,
     quick_sync_endpoint: Option<url::Url>,
-    relay_adapt_contract: Option<Address>,
 }
 
 /// Derives the mnemonic wallet's keys, registers it with sync and starts its
@@ -473,12 +472,9 @@ async fn register_mnemonic_wallet(
         use_indexed_wallet_catch_up: true,
     };
     let handle = deps.sync_manager.add_wallet(wallet_cfg).await?;
-    if let Some(auto_refill) = auto_refill.clone()
-        && let Some(relay_adapt_contract) = registration.relay_adapt_contract
-    {
+    if let Some(auto_refill) = auto_refill.clone() {
         maintenance.spawn_auto_refill(
             auto_refill,
-            relay_adapt_contract,
             WalletTask {
                 wallet: wallet.clone(),
                 wallet_handle: handle.clone(),
@@ -520,12 +516,7 @@ struct WalletTask {
 }
 
 impl WalletMaintenanceDeps<'_> {
-    fn spawn_auto_refill(
-        &self,
-        auto_refill: AutoRefillSettings,
-        relay_adapt_contract: Address,
-        task: WalletTask,
-    ) {
+    fn spawn_auto_refill(&self, auto_refill: AutoRefillSettings, task: WalletTask) {
         let chain_id = self.chain_id;
         let railgun_contract = self.railgun_contract;
         let wrapped_native_token = self.wrapped_native_token;
@@ -548,7 +539,6 @@ impl WalletMaintenanceDeps<'_> {
                 let cfg = AutoRefillConfig {
                     chain_id,
                     railgun_contract,
-                    relay_adapt_contract,
                     wrapped_native_token,
                     wallet,
                     wallet_handle: auto_refill_handle,
@@ -626,22 +616,3 @@ fn derive_evm_wallet_keys(
         })
         .collect()
 }
-
-/// Resolve the legacy `RelayAdapt`, which auto-refill needs to unwrap and send native funds.
-fn resolve_relay_adapt_contract(
-    chain_cfg: &Chain,
-    deployment_defaults: Option<&RailgunDeployment>,
-) -> Result<Option<Address>, BroadcasterServiceError> {
-    let relay_adapt_contract = chain_cfg
-        .relay_adapt_contract
-        .or_else(|| deployment_defaults.and_then(|config| config.relay_adapt_contract));
-    if relay_adapt_contract.is_none()
-        && matches!(&chain_cfg.key, Key::Mnemonic(mnemonic) if mnemonic.auto_refill.is_some())
-    {
-        return Err(BroadcasterServiceError::AutoRefillRequiresRelayAdapt);
-    }
-    Ok(relay_adapt_contract)
-}
-
-#[cfg(test)]
-mod tests;

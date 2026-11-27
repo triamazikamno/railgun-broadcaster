@@ -85,6 +85,7 @@ sol! {
     }
     function multicall(bool _requireSuccess, Call[] calldata _calls) external payable;
     function transfer(address recipient, uint256 amount) external;
+    function withdraw(uint256 wad) external;
 }
 
 pub const API_VERSION: &str = "8.3.0";
@@ -149,8 +150,6 @@ pub enum BroadcasterServiceError {
     LegacyShieldBlockMissing,
     #[error("deployment_block is not defined for this chain")]
     DeploymentBlockMissing,
-    #[error("auto_refill requires relay_adapt_contract, which is not defined for this chain")]
-    AutoRefillRequiresRelayAdapt,
 }
 
 #[derive(Debug, Error)]
