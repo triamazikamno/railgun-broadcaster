@@ -6,8 +6,8 @@ use config::Config;
 use eyre::{Result, WrapErr, bail, eyre};
 use local_db::{DbConfig, DbStore};
 use poi::poi::DEFAULT_WALLET_POI_RPC_URL;
-use railgun_wallet::ProverService;
 use railgun_wallet::artifacts::ArtifactSource;
+use railgun_wallet::{ProverService, WasmModuleCacheKey};
 use std::fs;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -106,7 +106,36 @@ fn indexed_artifact_source_config(cfg: &config::PoiArtifactSource) -> IndexedArt
         max_manifest_age: cfg.max_manifest_age.map(|age| age.into_inner()),
         concurrency: INDEXED_ARTIFACT_CONCURRENCY,
         max_in_flight_bytes: INDEXED_ARTIFACT_MAX_IN_FLIGHT_BYTES,
+        amount_statistics_ipns_name: None,
     }
+}
+
+/// The transaction prover and the POI recovery prover, sharing one circuit artifact source.
+fn circuit_provers(
+    cfg: &Config,
+    db: &Arc<DbStore>,
+) -> Result<(Arc<ProverService>, Arc<ProverService>)> {
+    let mut artifact_source =
+        ArtifactSource::default().with_cache_dir(db.blob_dir().join("artifacts"));
+    if let Some(path) = cfg.artifacts_metadata_dir.clone() {
+        artifact_source = artifact_source
+            .with_metadata_dir(path)
+            .wrap_err("set artifacts metadata dir")?;
+    }
+    if let Some(path) = cfg.artifacts_cache_dir.clone() {
+        artifact_source = artifact_source.with_cache_dir(path);
+    }
+    // The key lives only in memory, so compiled circuit modules are reused within a run and
+    // recompiled after a restart rather than trusted from a cache anyone could have written.
+    let module_cache_key = Arc::new(WasmModuleCacheKey::new(rand::random()));
+    let prover = || {
+        Arc::new(ProverService::new_with_db(
+            &artifact_source,
+            db,
+            Some(&module_cache_key),
+        ))
+    };
+    Ok((prover(), prover()))
 }
 
 #[tokio::main]
@@ -220,18 +249,7 @@ async fn main() -> Result<()> {
         });
     }
 
-    let mut artifact_source =
-        ArtifactSource::default().with_cache_dir(db.blob_dir().join("artifacts"));
-    if let Some(path) = cfg.artifacts_metadata_dir.clone() {
-        artifact_source = artifact_source
-            .with_metadata_dir(path)
-            .wrap_err("set artifacts metadata dir")?;
-    }
-    if let Some(path) = cfg.artifacts_cache_dir.clone() {
-        artifact_source = artifact_source.with_cache_dir(path);
-    }
-    let prover = Arc::new(ProverService::new_with_db(&artifact_source, &db));
-    let poi_recovery_prover = Arc::new(ProverService::new_with_db(&artifact_source, &db));
+    let (prover, poi_recovery_prover) = circuit_provers(&cfg, &db)?;
 
     let waku_client =
         Arc::new(Client::new(&waku_client_config(&cfg.waku)).wrap_err("create waku relay client")?);

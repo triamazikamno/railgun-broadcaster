@@ -18,7 +18,7 @@ use broadcaster_core::transact::{
     BroadcasterAuthorization, BroadcasterRawParamsTransact, BroadcasterTransactRequestType,
     parse_transact_calldata,
 };
-use railgun_wallet::notes::{Note, NoteCiphertext};
+use railgun_wallet::notes::{Note, NoteCiphertext, NoteOutputType};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -296,6 +296,7 @@ fn recovery_request_with_authorization_chain(
                 &sender.address_data(),
                 &receiver.address_data(),
                 &sender.viewing_private_key,
+                NoteOutputType::Change,
             )
             .unwrap();
             Transaction {
