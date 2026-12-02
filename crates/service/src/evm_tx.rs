@@ -37,8 +37,6 @@ const GAS_PRICE_BPS_DENOMINATOR: u128 = 10_000;
 pub(crate) const USER_TRANSACT_GAS_PRICE_BUFFER_BPS: u128 = 10_100;
 pub(crate) const MAINTENANCE_GAS_PRICE_BUFFER_BPS: u128 = 10_500;
 pub(crate) const EVM_GAS_LIMIT_BUFFER: u64 = 100_000;
-// Covers intrinsic gas, one authorization and the delegated nonce getter.
-pub(crate) const TX7702_DELEGATION_PROBE_GAS_LIMIT: u64 = 100_000;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EvmGasPricePolicy {
@@ -188,13 +186,19 @@ pub(crate) async fn prepare_evm_tx7702_transaction(
         .with_max_priority_fee_per_gas(max_priority_fee_per_gas)
         .with_nonce(nonce)
         .with_authorization_list(vec![signed_authorization]);
+    let estimated_gas = provider
+        .estimate_gas(tx_req.clone())
+        .await
+        .map_err(PrepareEvmTransactionError::EstimateGas)?;
+    let gas = estimated_gas + EVM_GAS_LIMIT_BUFFER;
     // An RPC that ignores the authorization can report success without executing the delegate.
-    // Bound the fee-bearing probe so it cannot inherit an unlimited RPC gas cap.
+    // Bound the fee-bearing probe by the signed limit, which already pays the fork's authorization
+    // cost, so it neither inherits an unlimited RPC gas cap nor relies on a fixed one.
     let delegation_result = provider
         .call(
             tx_req
                 .clone()
-                .with_gas_limit(TX7702_DELEGATION_PROBE_GAS_LIMIT)
+                .with_gas_limit(gas)
                 .with_input(RelayAdapt7702::nonceCall {}.abi_encode()),
         )
         .pending()
@@ -202,17 +206,12 @@ pub(crate) async fn prepare_evm_tx7702_transaction(
         .map_err(PrepareEvmTransactionError::Tx7702Simulation)?;
     RelayAdapt7702::nonceCall::abi_decode_returns(&delegation_result)
         .map_err(PrepareEvmTransactionError::Tx7702DelegationDecode)?;
-    let gas = provider
-        .estimate_gas(tx_req.clone())
-        .await
-        .map_err(PrepareEvmTransactionError::EstimateGas)?;
     // Validate the raw estimate so the buffer cannot hide an RPC estimation failure.
     provider
-        .call(tx_req.clone().with_gas_limit(gas))
+        .call(tx_req.clone().with_gas_limit(estimated_gas))
         .pending()
         .await
         .map_err(PrepareEvmTransactionError::Tx7702Simulation)?;
-    let gas = gas + EVM_GAS_LIMIT_BUFFER;
     let tx_req = tx_req.with_gas_limit(gas);
     let cost = U256::from(gas) * U256::from(max_fee_per_gas);
 

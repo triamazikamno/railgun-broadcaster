@@ -25,8 +25,8 @@ use std::time::Duration;
 use tx_submit::Queue;
 
 use crate::evm_tx::{
-    EVM_GAS_LIMIT_BUFFER, PrepareEvmTransactionError, TX7702_DELEGATION_PROBE_GAS_LIMIT,
-    prepare_evm_tx7702_transaction, prepare_evm_tx7702_with_fallback,
+    EVM_GAS_LIMIT_BUFFER, PrepareEvmTransactionError, prepare_evm_tx7702_transaction,
+    prepare_evm_tx7702_with_fallback,
 };
 use crate::transact_submitter::funded_submission_queue;
 
@@ -154,7 +154,14 @@ async fn tx7702_preparation_falls_back_from_bad_estimation_and_ignored_delegatio
     let delegate = Address::repeat_byte(0x23);
     let (params, _, _) = recovery_request(137, delegate, U256::from(9), Vec::new());
     for executes_delegation in [true, false] {
-        let failed = Tx7702RpcFixture::start(69_626, 1_475_582, executes_delegation).await;
+        // Without delegation the estimate covers the real call, so only the empty getter can
+        // trigger the fallback.
+        let failed_estimate = if executes_delegation {
+            69_626
+        } else {
+            1_500_000
+        };
+        let failed = Tx7702RpcFixture::start(failed_estimate, 1_475_582, executes_delegation).await;
         let working = Tx7702RpcFixture::start(1_500_000, 1_475_582, true).await;
         let pool = QueryRpcPool::new(
             vec![failed.url.clone(), working.url.clone()],
@@ -186,14 +193,6 @@ async fn tx7702_preparation_falls_back_from_bad_estimation_and_ignored_delegatio
                 .count(),
             1
         );
-        if !executes_delegation {
-            assert!(
-                !failed_requests
-                    .iter()
-                    .any(|request| request["method"] == "eth_estimateGas"),
-                "an empty delegated getter result must be rejected before estimation"
-            );
-        }
     }
 }
 
@@ -437,8 +436,8 @@ async fn execute_fee_outputs_cover_estimated_cost_before_recovery_queue_admissio
                 request.max_fee_per_gas = Some(U256::from(max_fee));
                 let asserter = Asserter::new();
                 asserter.push_success(&"0x7");
-                asserter.push_success(&format!("0x{:064x}", 9));
                 asserter.push_success(&format!("0x{estimated_gas:x}"));
+                asserter.push_success(&format!("0x{:064x}", 9));
                 asserter.push_success(&"0x");
                 let provider = ProviderBuilder::new().connect_mocked_client(asserter);
                 let prepared = prepare_evm_tx7702_transaction(
@@ -519,7 +518,7 @@ async fn prepared_tx7702_request_carries_owner_authorization_and_estimated_cost(
             .collect();
         assert_eq!(calls.len(), 2);
         let mut expected_probe = prepared.tx_req.clone();
-        expected_probe.gas = Some(TX7702_DELEGATION_PROBE_GAS_LIMIT);
+        expected_probe.gas = Some(300_000 + EVM_GAS_LIMIT_BUFFER);
         expected_probe.input = RelayAdapt7702::nonceCall {}.abi_encode().into();
         let mut expected_execution = prepared.tx_req.clone();
         expected_execution.gas = Some(300_000);
